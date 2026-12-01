@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>触感花园 - 裸眼3D太极疗愈版</title>
+    <style>
+        body {
+            margin: 0; overflow: hidden; background: #000000;
+            font-family: 'PingFang SC', sans-serif; color: white; user-select: none;
+        }
+        #canvas-container { width: 100vw; height: 100vh; display: block; position: absolute; top: 0; left: 0; z-index: 5; }
+        .input_video { display: none; }
+        
+        .hint {
+            position: absolute; bottom: 50px; width: 100%; text-align: center;
+            color: rgba(255, 255, 255, 0.8); pointer-events: none; letter-spacing: 6px; 
+            font-size: 20px; z-index: 20; transition: opacity 1.5s; font-weight: 300;
+            text-shadow: 0 2px 10px rgba(0,0,0,0.8);
+        }
+
+        #breath-ring {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) scale(0.5);
+            width: 300px; height: 300px; border-radius: 50%;
+            border: 1px solid rgba(200, 220, 255, 0.3); box-shadow: 0 0 50px rgba(200, 220, 255, 0.2) inset;
+            opacity: 0; z-index: 15; transition: opacity 1.5s, transform 1s linear; pointer-events: none;
+        }
+
+        #fog {
+            position: absolute; top: 0; left: 0; width: 100vw; height: 100vh;
+            background: radial-gradient(circle, rgba(20, 30, 50, 0.95) 0%, rgba(0, 0, 0, 1) 100%);
+            z-index: 25; pointer-events: none; transition: opacity 3s ease-in-out;
+        }
+
+        #name-container {
+            display: none; position: absolute; top: 65%; left: 50%;
+            transform: translate(-50%, -50%); text-align: center; z-index: 30; pointer-events: auto;
+            opacity: 0; transition: opacity 3s ease-in-out;
+        }
+        #transition-text { color: #fff; font-size: 20px; letter-spacing: 4px; margin-bottom: 20px; font-weight: 300; }
+        #name-input {
+            background: rgba(0,0,0,0.5); border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 30px; color: #fff; font-size: 20px; text-align: center; outline: none; width: 220px; padding: 12px; letter-spacing: 3px;
+        }
+        #save-btn {
+            margin-top: 25px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255, 255, 255, 0.4);
+            color: rgba(255, 255, 255, 0.9); padding: 10px 35px; border-radius: 30px; cursor: pointer; 
+            font-size: 16px; letter-spacing: 2px; transition: all 1s;
+        }
+        #save-btn:hover { background: rgba(255,255,255,0.3); }
+
+        #fullscreen-btn {
+            position: absolute; bottom: 30px; right: 30px; padding: 12px 28px;
+            background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.2);
+            color: rgba(255, 255, 255, 0.8); border-radius: 30px; cursor: pointer;
+            backdrop-filter: blur(10px); font-size: 14px; letter-spacing: 2px;
+            transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1); z-index: 100;
+        }
+        #fullscreen-btn:hover { background: rgba(255, 255, 255, 0.15); transform: translateY(-2px); box-shadow: 0 10px 20px rgba(0,0,0,0.5); color: #fff; }
+
+        #loading {
+            position: absolute; inset: 0; display: flex; flex-direction: column;
+            justify-content: center; align-items: center; background: #000; z-index: 999; transition: opacity 0.8s ease;
+        }
+        .spinner { width: 40px; height: 40px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #fff; border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 20px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+</head>
+<body>
+    <div id="loading">
+        <div class="spinner"></div>
+        <div style="letter-spacing: 2px; font-size:14px; color:rgba(255,255,255,0.6)">正在校准太极空间...</div>
+    </div>
+    
+    <div id="fog"></div>
+    <div id="breath-ring"></div>
+    <video class="input_video"></video>
+    <div id="canvas-container"></div>
+
+    <div class="hint" id="hint-text">请挥动双手，拨开迷雾</div>
+
+    <div id="name-container">
+        <div id="transition-text">星光已归位，愿为它留名吗？</div>
+        <input type="text" id="name-input" maxlength="8" placeholder="留下名字" autocomplete="off"><br>
+        <button id="save-btn">留在夜空</button>
+    </div>
+
+    <button id="fullscreen-btn">全屏沉浸</button>
+
+    <script>
+        const PARTICLE_COUNT = 15000; 
+        let scene, camera, renderer, particles;
+        
+        let targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+        let currentPositions = new Float32Array(PARTICLE_COUNT * 3);
+        let colors = new Float32Array(PARTICLE_COUNT * 3); 
+        
+        let handScale = 1.0, targetHandScale = 1.0;
+        let handPos = new THREE.Vector3(0, 0, 0);
+        let targetHandPos = new THREE.Vector3(0, 0, 0);
+
+        let gameState = 'intro'; 
+        let fogOpacity = 1.0;
+        let breathTimer = null;
+        let gatherTimer = 0; // 用于判断双手合拢保持的时间
+        let launchY = 0; // 托举高度
+
+        const params = {
+            baseColor: '#66bbff', // 冰蓝
+            secondaryColor: '#ff99ff', // 淡紫
+            particleSize: 0.45, // 大尺寸，配合近景
+            spreadSpeed: 0.08 // 阻尼速度
+        };
+
+        function createGlowTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 128; canvas.height = 128;
+            const context = canvas.getContext('2d');
+            const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            gradient.addColorStop(0.3, 'rgba(200, 220, 255, 0.8)');
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            context.fillStyle = gradient; context.fillRect(0, 0, 128, 128);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function initThree() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.008); 
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.01, 2000);
+            camera.position.z = 30; 
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            const geometry = new THREE.BufferGeometry();
+            for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
+                currentPositions[i] = (Math.random() - 0.5) * 150; 
+            }
+            geometry.setAttribute('position', new THREE.BufferAttribute(currentPositions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: params.particleSize,
+                map: createGlowTexture(), 
+                vertexColors: true, 
+                transparent: true,
+                opacity: 0.9,
+                blending: THREE.AdditiveBlending, 
+                depthWrite: false,
+                sizeAttenuation: true
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            generate3DGalaxy();
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function generate3DGalaxy() {
+            let i3 = 0;
+            const color1 = new THREE.Color(params.baseColor);
+            const color2 = new THREE.Color(params.secondaryColor);
+            const mixedColor = new THREE.Color();
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                let x, y, z;
+                let colorRatio = Math.random(); 
+
+                const branchCount = 3;
+                const branch = i % branchCount;
+                const r = Math.random() * 18; 
+                const theta = r * 0.5 + (branch * Math.PI * 2) / branchCount;
+                
+                // Z轴大范围分布，制造强烈的纵深
+                const zSpread = (Math.random() - 0.5) * 40; 
+
+                x = Math.cos(theta) * r + (Math.random() - 0.5) * 2;
+                y = (Math.random() - 0.5) * (18 - r) * 0.3 + (Math.random() - 0.5) * 2; 
+                z = Math.sin(theta) * r + zSpread; 
+
+                colorRatio = r / 18; 
+
+                targetPositions[i3] = x;
+                targetPositions[i3+1] = y;
+                targetPositions[i3+2] = z; 
+
+                mixedColor.lerpColors(color1, color2, colorRatio);
+                colors[i3] = mixedColor.r;
+                colors[i3+1] = mixedColor.g;
+                colors[i3+2] = mixedColor.b;
+
+                i3 += 3;
+            }
+            particles.geometry.attributes.color.needsUpdate = true;
+        }
+
+        // ✨ 替换为全身姿态识别（Pose）
+        function initPoseTracking() {
+            const videoElement = document.querySelector('.input_video');
+            const pose = new Pose({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`});
+
+            pose.setOptions({
+                modelComplexity: 1,
+                smoothLandmarks: true,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            pose.onResults(results => {
+                if (results.poseLandmarks) {
+                    const lm = results.poseLandmarks;
+                    // 获取左右手腕节点（15, 16）
+                    const lw = lm[15], rw = lm[16];
+                    
+                    // 转换为屏幕坐标并镜像处理 (X轴取反)
+                    const x1 = (1 - lw.x) * window.innerWidth - window.innerWidth / 2;
+                    const y1 = (lw.y * window.innerHeight) - window.innerHeight / 2;
+                    const x2 = (1 - rw.x) * window.innerWidth - window.innerWidth / 2;
+                    const y2 = (rw.y * window.innerHeight) - window.innerHeight / 2;
+
+                    const centerX = (x1 + x2) / 2;
+                    const centerY = (y1 + y2) / 2;
+                    const dist = Math.sqrt(Math.pow(x1 - x2, 2) + Math.pow(y1 - y2, 2));
+
+                    // 拨雾阶段
+                    if (gameState === 'intro') {
+                        fogOpacity -= 0.03;
+                        document.getElementById('fog').style.opacity = Math.max(0, fogOpacity);
+                        if (fogOpacity <= 0) startBreathing();
+                        return;
+                    }
+
+                    // 互动阶段
+                    if (gameState === 'interact') {
+                        // 映射中心坐标到 3D 空间
+                        targetHandPos.x = (centerX / window.innerWidth) * 40; 
+                        targetHandPos.y = -(centerY / window.innerHeight) * 40; 
+                        
+                        // 双手距离映射缩放 (0.3倍到1.8倍)
+                        let normalizedDist = (dist - 50) / 400;
+                        normalizedDist = Math.max(0, Math.min(1, normalizedDist));
+                        targetHandScale = 0.3 + normalizedDist * 1.5; 
+
+                        // 判断是否触发聚拢升空
+                        if (dist < 200) {
+                            gatherTimer++;
+                            if (gatherTimer > 60) { // 保持合拢 60帧（约2秒）
+                                launchY += 0.5; // 往上飘
+                                targetHandPos.y += launchY; // 带动整体上升
+                                
+                                if (launchY > 200) { // 飞得够高了，进入命名阶段
+                                    gameState = 'naming';
+                                    document.getElementById('name-container').style.display = 'block';
+                                    setTimeout(() => document.getElementById('name-container').style.opacity = 1, 100);
+                                    document.getElementById('hint-text').innerText = "";
+                                }
+                            }
+                        } else {
+                            gatherTimer = 0;
+                            launchY = 0;
+                        }
+                    }
+                }
+            });
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => { await pose.send({image: videoElement}); },
+                width: 640, height: 480
+            });
+            
+            cameraUtils.start().then(() => {
+                const loading = document.getElementById('loading');
+                loading.style.opacity = '0';
+                setTimeout(() => loading.style.display = 'none', 800);
+            });
+        }
+
+        const hintText = document.getElementById('hint-text');
+        const breathRing = document.getElementById('breath-ring');
+
+        function startBreathing() {
+            gameState = 'breathe';
+            hintText.innerText = "深吸气……缓慢呼气……";
+            breathRing.style.opacity = 1;
+            
+            let scale = 0.5, growing = true;
+            breathTimer = setInterval(() => {
+                if (growing) { scale += 0.01; if (scale > 1.2) growing = false; }
+                else { scale -= 0.01; if (scale < 0.5) growing = true; }
+                breathRing.style.transform = `translate(-50%, -50%) scale(${scale})`;
+            }, 50);
+
+            setTimeout(() => {
+                clearInterval(breathTimer);
+                breathRing.style.opacity = 0;
+                gameState = 'interact';
+                hintText.innerText = "双手靠近聚拢，双手张开绽放";
+            }, 8000); 
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (particles) {
+                particles.rotation.y += 0.0015;
+                particles.rotation.x += 0.0005;
+
+                handScale += (targetHandScale - handScale) * 0.08;
+                handPos.lerp(targetHandPos, 0.05);
+
+                const positions = particles.geometry.attributes.position.array;
+                for (let i = 0; i < PARTICLE_COUNT * 3; i+=3) {
+                    const targetX = targetPositions[i] * handScale;
+                    const targetY = targetPositions[i+1] * handScale;
+                    const targetZ = targetPositions[i+2] * handScale; 
+
+                    const finalX = targetX + handPos.x;
+                    const finalY = targetY + handPos.y;
+                    const finalZ = targetZ + handPos.z;
+
+                    positions[i] += (finalX - positions[i]) * params.spreadSpeed;
+                    positions[i+1] += (finalY - positions[i+1]) * params.spreadSpeed;
+                    positions[i+2] += (finalZ - positions[i+2]) * params.spreadSpeed;
+                }
+                particles.geometry.attributes.position.needsUpdate = true;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        initThree();
+        initPoseTracking();
+        animate();
+        
+        document.getElementById('fullscreen-btn').addEventListener('click', () => {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen();
+            } else {
+                document.exitFullscreen();
+            }
+        });
+    </script>
+</body>
+</html>
