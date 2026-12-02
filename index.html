@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -43,7 +43,9 @@ window.addEventListener('unhandledrejection', function(e){
   #savebtn:hover{background:rgba(160,190,255,.12);border-color:rgba(200,220,255,.6);}
   #tip{position:absolute;left:50%;bottom:42px;transform:translateX(-50%);
     font-size:11px;letter-spacing:.3em;color:rgba(255,255,255,.28);
-    opacity:0;transition:opacity 1.4s ease;white-space:nowrap;}
+    opacity:0;transition:opacity 1.4s ease;white-space:nowrap;pointer-events:none;}
+  #tip.retry{color:rgba(190,220,255,.72);cursor:pointer;
+    border-bottom:1px solid rgba(190,220,255,.28);padding-bottom:3px;}
   #legal{position:absolute;left:18px;bottom:14px;font-size:10px;letter-spacing:.06em;
     color:rgba(255,255,255,.16);}
   #hud{position:absolute;right:12px;top:10px;font:11px/1.6 ui-monospace,Consolas,monospace;
@@ -106,14 +108,21 @@ var CFG = {
   PARTICLE_MAX: 45000,
   DPR_MAX: 2,
   FOG_TARGET: 0.58,        // 雾清除到多少比例算拨开
+  FOG_RADIUS: 0.085,       // 擦雾笔刷半径（归一化）
+  FOG_MIN_SPEED: 0.04,     // 低于这个速度不算"在擦"
   CLOSE_SPREAD: 0.13,      // 双手间距小于它开始计合拢
-  HOLD_MS: 1100,           // 合拢保持多久触发
+  HOLD_MS: 1200,           // 双手合拢保持多久触发
+  HOLD_MS_ONE: 1500,       // 单手按住静止多久触发
   BURST_HOLD: 1.7,         // 收缩到极致后多久爆发
   KAPPA_LO: 1.4,           // 曲率门槛（1/半径，越大越圆）
   KAPPA_HI: 3.6,
+  ROT_START: 3.14,         // 累积转过半圈才开始聚光
+  ROT_FULL: 6.283,         // 转过一圈后按满速增长
   SPEED_SCATTER: 1.15,     // 超过这个速度开始打散
-  GATHER_RATE: 0.34,
-  GATHER_DECAY: 0.16
+  GATHER_RATE: 0.28,       // 聚光速度（每秒涨幅）
+  GATHER_DECAY: 0.20,      // 画乱/松手时的回落
+  GATHER_DECAY_STILL: 0.10,// 静止时回落更慢，给"合拢"留出窗口
+  HAND_GRACE: 0.5          // 手部数据 500ms 内优先于指针
 };
 
 /* ---------- 常量与工具 ---------- */
@@ -455,52 +464,76 @@ var IN = {
   active: false,
   cx: 0.5, cy: 0.5,     // 平滑后的中心
   spread: 0.35,         // 双手间距
+  spreadKnown: false,   // false = 只有单点输入，间距无意义
   speed: 0,             // 归一化/秒
   kappa: 0,             // 曲率
+  rot: 0,               // 累积旋转角（弧度，真的画圈才涨）
   gather: 0,            // 0..1
   scatter: 0,           // 打散冲量
   closeHold: 0,
+  holdNeed: 1200,
   lastSrc: 'none',
+  lastInputAt: -99,
   micBreath: 0
 };
-var raw = { hands:[], active:false };
-var pv = { x:0.5, y:0.5, t:0, init:false };
+var raw = { hands:[], active:false, src:'none', srcAt:0 };
+var pv = { x:0.5, y:0.5, t:0, init:false, ang:0 };
+var ptrDown = false;
+try{ window.__IN = IN; window.__CFG = CFG; }catch(e){}
 
-function pushRawHands(arr){
+function pushRawHands(arr, src){
   raw.hands = arr; raw.active = arr.length > 0;
+  if(src){ raw.src = src; raw.srcAt = performance.now(); }
+  if(arr.length){ IN.lastSrc = src || IN.lastSrc; IN.lastInputAt = T; }
+}
+function handFresh(){ return raw.src === 'hands' && (performance.now() - raw.srcAt) < CFG.HAND_GRACE*1000; }
+function clearPointerInput(){
+  if(raw.src === 'pointer'){ pushRawHands([], 'pointer'); }
 }
 
 document.addEventListener('pointermove', function(e){
-  if(FORCE_P && IN.lastSrc === 'hands') return;
-  var x = e.clientX/innerWidth, y = e.clientY/innerHeight;
-  // 单指模拟双手：以指针为中心，左右各偏移一点
-  pushRawHands([{x:clamp(x+0.045,0,1),y:y},{x:clamp(x-0.045,0,1),y:y}]);
-  IN.lastSrc = IN.lastSrc==='hands' ? 'hands' : 'pointer';
+  if(handFresh()) return;                        // 手部数据优先，鼠标不抢
+  if(!ptrDown && !(e.buttons > 0)) return;       // 只是悬停 → 不算输入
+  pushRawHands([{x:clamp(e.clientX/innerWidth,0,1), y:clamp(e.clientY/innerHeight,0,1)}], 'pointer');
 }, {passive:true});
 document.addEventListener('pointerdown', function(e){
   onFirstGesture();
-  if(IN.lastSrc !== 'hands'){
-    var x = e.clientX/innerWidth, y = e.clientY/innerHeight;
-    pushRawHands([{x:clamp(x+0.02,0,1),y:y},{x:clamp(x-0.02,0,1),y:y}]);
-    IN.lastSrc = 'pointer';
-  }
+  if(retryCameraGuard()) return;
+  if(handFresh()) return;
+  ptrDown = true;
+  pushRawHands([{x:clamp(e.clientX/innerWidth,0,1), y:clamp(e.clientY/innerHeight,0,1)}], 'pointer');
+}, {passive:true});
+document.addEventListener('pointerup', function(){ ptrDown = false; clearPointerInput(); }, {passive:true});
+document.addEventListener('pointercancel', function(){ ptrDown = false; clearPointerInput(); }, {passive:true});
+document.addEventListener('touchstart', function(e){
+  onFirstGesture();
+  if(retryCameraGuard()) return;
+  if(handFresh()) return;
+  ptrDown = true;
+  var t = e.touches[0]; if(!t) return;
+  pushRawHands([{x:clamp(t.clientX/innerWidth,0,1), y:clamp(t.clientY/innerHeight,0,1)}], 'pointer');
 }, {passive:true});
 document.addEventListener('touchmove', function(e){
-  if(IN.lastSrc === 'hands') return;
+  if(handFresh()) return;
   var t = e.touches[0]; if(!t) return;
-  pushRawHands([{x:clamp(t.clientX/innerWidth+0.05,0,1),y:t.clientY/innerHeight},
-                {x:clamp(t.clientX/innerWidth-0.05,0,1),y:t.clientY/innerHeight}]);
-  IN.lastSrc = 'pointer';
+  pushRawHands([{x:clamp(t.clientX/innerWidth,0,1), y:clamp(t.clientY/innerHeight,0,1)}], 'pointer');
 }, {passive:true});
+document.addEventListener('touchend', function(){ ptrDown = false; clearPointerInput(); }, {passive:true});
 
 function updateInput(dt){
   if(DEMO) demoInput(T);
 
+  // 手部数据 800ms 没更新 → 视为手离开画面
+  if(raw.src === 'hands' && !DEMO && (performance.now() - raw.srcAt) > 800){ raw.active = false; }
+
   if(!raw.active){
     IN.active = false;
     IN.speed = damp(IN.speed,0,4,dt);
-    IN.gather = damp(IN.gather, IN.gather-0.5*dt, 2, dt);
-    IN.gather = clamp(IN.gather,0,1);
+    IN.kappa = damp(IN.kappa,0,2.5,dt);
+    IN.rot = damp(IN.rot,0,0.6,dt);
+    IN.gather = clamp(IN.gather - CFG.GATHER_DECAY_STILL*dt, 0, 1);
+    IN.closeHold = Math.max(0, IN.closeHold - dt*1600);
+    pv.init = false;
     return;
   }
 
@@ -515,8 +548,10 @@ function updateInput(dt){
   if(n >= 2){
     var dx = raw.hands[0].x-raw.hands[1].x, dy = raw.hands[0].y-raw.hands[1].y;
     IN.spread = damp(IN.spread, Math.sqrt(dx*dx+dy*dy), 6, dt);
+    IN.spreadKnown = true;
   } else {
     IN.spread = damp(IN.spread, 0.35, 3, dt);
+    IN.spreadKnown = false;              // 单点输入没有"双手间距"
   }
 
   // 速度与曲率
@@ -534,8 +569,15 @@ function updateInput(dt){
       var kappaNow = (ang/ds) * 0.5;     // 弧度/归一化距离
       IN.kappa = damp(IN.kappa, kappaNow, 3.2, dt);
       pv.ang = Math.atan2(dys,dxs);
+
+      // 累积旋转角：只有"圆度够 + 不太快"的位移才计入（直线/乱晃不计）
+      var calmNow = 1 - smoothstep(CFG.SPEED_SCATTER*0.6, CFG.SPEED_SCATTER, IN.speed);
+      var qk = smoothstep(CFG.KAPPA_LO*0.45, CFG.KAPPA_HI*0.75, IN.kappa);
+      if(calmNow > 0.25){ IN.rot += ang * qk * calmNow; }
+      else { IN.rot = damp(IN.rot, 0, 0.15, dt); }
     } else {
       IN.kappa = damp(IN.kappa, 0, 2.5, dt);
+      IN.rot = damp(IN.rot, 0, 0.15, dt);
     }
   } else {
     pv.ang = 0;
@@ -543,15 +585,17 @@ function updateInput(dt){
   pv.x = cx; pv.y = cy; pv.t = now; pv.init = true;
   IN.active = true;
 
-  // 聚光判据：够圆 + 不太快
-  var roundness = smoothstep(CFG.KAPPA_LO, CFG.KAPPA_HI, IN.kappa);
+  // 聚光判据：够圆 + 不太快 + 已经真的转够圈数
+  var roundness = smoothstep(CFG.KAPPA_LO*0.45, CFG.KAPPA_HI*0.75, IN.kappa);
   var calm = 1 - smoothstep(CFG.SPEED_SCATTER*0.55, CFG.SPEED_SCATTER, IN.speed);
   var drive = roundness * calm;
+  var rotGate = clamp(IN.rot / CFG.ROT_FULL, 0, 1);   // 3 圈之后才满速
 
-  if(drive > 0.25){
-    IN.gather = clamp(IN.gather + drive*CFG.GATHER_RATE*dt, 0, 1);
+  if(drive > 0.25 && IN.rot > CFG.ROT_START){
+    IN.gather = clamp(IN.gather + drive*CFG.GATHER_RATE*dt*rotGate, 0, 1);
   } else {
-    IN.gather = clamp(IN.gather - CFG.GATHER_DECAY*dt, 0, 1);
+    var dec = (IN.speed < 0.25) ? CFG.GATHER_DECAY_STILL : CFG.GATHER_DECAY;
+    IN.gather = clamp(IN.gather - dec*dt, 0, 1);
   }
 
   // 快速直戳 → 打散
@@ -561,8 +605,15 @@ function updateInput(dt){
     IN.scatter = damp(IN.scatter, 0, 2.4, dt);
   }
 
-  // 合拢
-  if(IN.spread < CFG.CLOSE_SPREAD && IN.speed < 0.35){
+  // 合拢：双手看间距，单手看"按住不动 + 已经聚满"
+  if(S === STATE.CLOSE){
+    if(raw.active) IN.closeHold += dt*1000;
+    return;
+  }
+  var still = IN.speed < (IN.spreadKnown ? 0.30 : 0.18);
+  var nearBy = IN.spreadKnown ? (IN.spread < CFG.CLOSE_SPREAD) : (IN.gather > 0.80);
+  IN.holdNeed = IN.spreadKnown ? CFG.HOLD_MS : CFG.HOLD_MS_ONE;
+  if(still && nearBy && IN.gather > 0.72){
     IN.closeHold += dt*1000;
   } else {
     IN.closeHold = Math.max(0, IN.closeHold - dt*1600);
@@ -606,7 +657,7 @@ function demoInput(t){
   else {
     hs = [{x:0.5+0.12*Math.sin((t-200)*0.25), y:0.5+0.06*Math.cos((t-200)*0.3)}];
   }
-  pushRawHands(hs);
+  pushRawHands(hs, 'demo');
   if(hs.length) IN.lastSrc = 'demo';
 }
 
@@ -870,15 +921,18 @@ function setState(s){
     resetFieldToHome();
   }
   if(s === STATE.FOG){
-    say('把手放进来，慢慢拨开');
+    say('把手举进画面，慢慢扫开');
+    showTip(camSrc === 'hands' ? '' : '按住鼠标左键，慢慢扫开这层雾');
     if(fogCv){ fogCv.style.transition = 'opacity 2.6s ease'; fogCv.style.opacity = '1'; }
   }
   if(s === STATE.GATHER){
     say('慢一点', '圆一点');
+    showTip(camSrc === 'hands' ? '' : '按住鼠标左键再画圈，转过三圈才亮');
     if(fogCv){ fogCv.style.transition = 'opacity 3.2s ease'; fogCv.style.opacity = '0'; }
   }
   if(s === STATE.CLOSE){
     say('合拢', '别急');
+    showTip('');
   }
   if(s === STATE.BURST){
     say('');
@@ -936,31 +990,27 @@ function updateState(dt){
   var t = stateT;
 
   if(S === STATE.LANDING){
-    if(!DEMO){
-      if(t > 9 || (IN.active && T > 1.2 && IN.speed > 0.05)) setState(STATE.FOG);
-    } else if(T > 14) setState(STATE.FOG);
+    if(DEMO){ if(T > 14) setState(STATE.FOG); }
+    else if(IN.active && IN.lastInputAt > 0 && t > 5) setState(STATE.FOG);
   }
 
   else if(S === STATE.FOG){
     if(fogFading && fogFadeT > 1.2) setState(STATE.GATHER);
-    else if(t > 90) setState(STATE.GATHER);
     fogFadeT += dt;
   }
 
   else if(S === STATE.GATHER){
-    if(!DEMO){
-      if(IN.gather > 0.92 && IN.spread < CFG.CLOSE_SPREAD*2.2) setState(STATE.CLOSE);
-      if(IN.closeHold > CFG.HOLD_MS) setState(STATE.CLOSE);
-      if(t > 240) setState(STATE.CLOSE);
-    } else if(T > 122) setState(STATE.CLOSE);
+    if(DEMO){ if(T > 122) setState(STATE.CLOSE); }
+    else if(IN.closeHold > IN.holdNeed) setState(STATE.CLOSE);
   }
 
   else if(S === STATE.CLOSE){
-    if(!DEMO){
-      var cond = (IN.closeHold > CFG.HOLD_MS) || (IN.gather > 0.96 && t > 4);
-      if(cond && t > CFG.BURST_HOLD) { burstNow(); }
-      if(t > 40) { burstNow(); }
-    } else if(T > 148) burstNow();
+    if(DEMO){ if(T > 148) burstNow(); }
+    else {
+      var left = !raw.active || IN.speed > CFG.SPEED_SCATTER*0.8;
+      if(t > 0.9 && left) setState(STATE.GATHER);
+      else if(t > CFG.BURST_HOLD) burstNow();
+    }
   }
 
   else if(S === STATE.BURST){
@@ -1095,7 +1145,7 @@ function onFirstGesture(){
   if(!audioStarted) startAmbient();
   else if(audioBlocked) retryAudio();
   if(actx && actx.state === 'suspended') actx.resume();
-  if(!DEMO && !audioBlocked) hideTip();
+  if(!DEMO && !audioBlocked && camSrc !== 'fail') hideTip();
 }
 
 function retryAudio(){
@@ -1156,6 +1206,9 @@ function updateAudio(dt){
 /* ---------- 摄像头 + 手部 21 点 ---------- */
 var camOn = false, camStream = null, vidEl = null, mpHands = null;
 var camSrc = 'off', lastHandAt = 0, camTried = false;
+var camPhase = '', camErr = '';
+var camFrames = 0, camResults = 0, camHands = 0;
+var camRetryAt = 0;
 var MP_BASE = '';
 
 function loadScript(src){
@@ -1168,28 +1221,47 @@ function loadScript(src){
   });
 }
 
-function camFail(msg){
+function camFail(msg, reason){
   if(camSrc === 'hands') return;
   camSrc = 'fail';
+  camPhase = reason || 'fail';
   showTip(msg);
+  ui.tip.classList.add('retry');
+}
+
+// 点一下提示 → 重试摄像头（用户在 fail 状态下最自然的动作）
+function retryCameraGuard(){
+  if(camSrc !== 'fail') return false;
+  if(performance.now() - camRetryAt < 1200) return true;
+  camRetryAt = performance.now();
+  camTried = false; camSrc = 'off'; camPhase = 'retry'; camErr = '';
+  camFrames = 0; camResults = 0; camHands = 0;
+  ui.tip.classList.remove('retry');
+  showTip('正在重新连接摄像头…');
+  setTimeout(startHands, 60);
+  return true;
 }
 
 function startHands(){
   if(DEMO || FORCE_P || camTried) return;
   camTried = true;
-  if(Q.get('cam') === '0'){ camFail('摄像头已关闭，用鼠标轻轻划也可以'); return; }
+  camPhase = 'loading';
+  if(Q.get('cam') === '0'){ camFail('摄像头已关闭，按住鼠标划也可以', 'off'); return; }
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-    camFail('这台设备没有摄像头，用鼠标轻轻划也可以');
+    camFail('这台设备没有摄像头，按住鼠标划也可以', 'nodev');
     return;
   }
 
+  // 分级超时：模型 20MB，慢网 9 秒根本下不完 —— 这里给到 20s / 45s
   var guard = setTimeout(function(){
-    if(camSrc === 'hands') return;
-    camFail('没认出你的手，用鼠标轻轻划也一样');
-  }, 9000);
+    if(camSrc === 'hands' || camSrc === 'fail') return;
+    camPhase = 'slow';
+    showTip('还在准备摄像头…再等一下');
+  }, 20000);
 
   loadScript(MP_BASE + 'hands.js').then(function(){
     if(typeof window.Hands !== 'function') throw new Error('no Hands');
+    camPhase = 'gum';
     return navigator.mediaDevices.getUserMedia({
       video:{ width:640, height:480, facingMode:'user' }, audio:false
     });
@@ -1207,12 +1279,13 @@ function startHands(){
     mpHands.setOptions({
       maxNumHands: 2,
       modelComplexity: 0,
-      minDetectionConfidence: 0.55,
-      minTrackingConfidence: 0.5
+      minDetectionConfidence: 0.45,   // 放宽，先能认出来再说
+      minTrackingConfidence: 0.4
     });
     mpHands.onResults(onHands);
     camOn = true;
     camSrc = 'boot';
+    camPhase = 'pumping';
     pumpFrames();
     clearTimeout(guard);
     camWatchdog();
@@ -1220,12 +1293,15 @@ function startHands(){
     clearTimeout(guard);
     console.warn('[hands] 降级到鼠标', err && err.name, err && err.message);
     var n = (err && err.name) || '';
+    camErr = n || 'error';
     if(n === 'NotAllowedError' || n === 'SecurityError'){
-      camFail('不用给权限也行，用鼠标轻轻划一样玩');
+      camFail('没给摄像头权限 · 点这里重试，或按住鼠标划', 'denied');
     } else if(n === 'NotFoundError' || n === 'OverconstrainedError'){
-      camFail('没找到摄像头，用鼠标轻轻划也可以');
+      camFail('没找到摄像头 · 按住鼠标划也可以', 'nodev');
+    } else if(/no Hands|load fail/.test(String(err && err.message))){
+      camFail('手势模型没加载上 · 点这里重试', 'model');
     } else {
-      camFail('手势没接上，用鼠标轻轻划也可以');
+      camFail('手势没接上 · 点这里重试，或按住鼠标划', 'error');
     }
   });
 }
@@ -1233,31 +1309,38 @@ function startHands(){
 function camWatchdog(){
   setTimeout(function(){
     if(camSrc === 'hands') return;
-    camFail('没认出你的手，用鼠标轻轻划也一样');
-  }, 12000);
+    if(camSrc === 'fail') return;
+    camPhase = 'noresult';
+    camFail('没认出你的手 · 把手举进画面，或点这里重试', 'noresult');
+  }, 45000);
 }
 
 function pumpFrames(){
   if(!camOn) return;
   try{
-    if(vidEl && vidEl.readyState >= 2) mpHands.send({ image: vidEl });
+    if(vidEl && vidEl.readyState >= 2){ camFrames++; mpHands.send({ image: vidEl }); }
   }catch(e){}
   setTimeout(pumpFrames, 55);   // ≈18fps，够用又不抢主线程
 }
 
 var hsSm = null;   // 每只手的平滑状态
 function onHands(res){
+  camResults++;
   var lms = res && res.multiHandLandmarks;
   var now = performance.now();
   if(!lms || !lms.length){
+    camHands = 0;
     if(now - lastHandAt > 1200 && camSrc === 'hands'){
       raw.hands = []; raw.active = false;
       camSrc = 'none';
+      camPhase = 'idle';
     }
     return;
   }
   lastHandAt = now;
   camSrc = 'hands';
+  camPhase = 'tracking';
+  camHands = lms.length;
 
   var pts = [];
   for(var i=0;i<lms.length && i<2;i++){
@@ -1282,9 +1365,10 @@ function onHands(res){
     hsSm[j].y = lerp(hsSm[j].y, pts[j].y, 0.35);
     pts[j] = {x:hsSm[j].x, y:hsSm[j].y};
   }
-  pushRawHands(pts);
+  pushRawHands(pts, 'hands');
   IN.lastSrc = 'hands';
   showTip('');
+  ui.tip.classList.remove('retry');
 }
 
 function releaseCamera(){
@@ -1308,11 +1392,14 @@ function checkPerf(dt){
         'fps   ' + (1/avg).toFixed(0) + '\n' +
         'pts   ' + renderCount + '\n' +
         'src   ' + IN.lastSrc + '\n' +
-        'cam   ' + camSrc + '\n' +
-        'gather ' + IN.gather.toFixed(2) + '\n' +
+        'cam   ' + camSrc + (camPhase ? ' · ' + camPhase : '') + (camErr ? ' (' + camErr + ')' : '') + '\n' +
+        'camio ' + camFrames + '→' + camResults + '  hands ' + camHands + '\n' +
+        'gather ' + IN.gather.toFixed(2) + '  rot ' + (IN.rot/6.2832).toFixed(2) + '圈\n' +
         'kappa ' + IN.kappa.toFixed(2) + '\n' +
         'speed ' + IN.speed.toFixed(2) + '\n' +
-        'spread ' + IN.spread.toFixed(2);
+        'hold  ' + IN.closeHold.toFixed(0) + '/' + IN.holdNeed.toFixed(0) + '\n' +
+        'fog   ' + (fogCleared/(fogCols*fogRows)).toFixed(2) + '\n' +
+        'spread ' + (IN.spreadKnown ? IN.spread.toFixed(2) : 'n/a');
     }
     // LOD
     var perms = CFG.PARTICLE_MAX;
@@ -1342,10 +1429,11 @@ function tick(now){
 
   updateInput(dt);
 
-  // 雾：只在 fog 阶段绘制
+  // 雾：只在 fog 阶段、且真的在移动时擦除
   if(S === STATE.FOG && IN.active){
-    var nx = IN.hands.length ? IN.hands[0].x : IN.cx;
-    eraseFog(IN.cx, IN.cy, 0.11);
+    if(IN.speed > CFG.FOG_MIN_SPEED || DEMO){
+      eraseFog(IN.cx, IN.cy, CFG.FOG_RADIUS);
+    }
   }
   if(S === STATE.FOG && IN.active && Math.random() < 0.008) playRipple();
 
@@ -1458,7 +1546,7 @@ function tgFail(msg){
 function ensureThree(){
   if(window.THREE){ startGarden(); return; }
   var urls = [
-    'three.min.js',
+    'vendor/three.min.js',
     'https://unpkg.com/three@0.128.0/build/three.min.js',
     'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js',
     'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'
@@ -1467,7 +1555,7 @@ function ensureThree(){
   (function next(){
     if(window.THREE){ startGarden(); return; }
     if(i >= urls.length){
-      tgFail('渲染引擎没有加载成功。<br>请确认 <b>three.min.js</b> 已经一起上传，'
+      tgFail('渲染引擎没有加载成功。<br>请确认 <b>vendor/three.min.js</b> 已经一起上传，'
         + '或者连上网再刷新一次。');
       return;
     }
@@ -1482,7 +1570,7 @@ function ensureThree(){
 
 /* 8 秒还没起来 → 至少别让人对着「正在校准」发呆 */
 setTimeout(function(){
-  if(!window.THREE) tgFail('正在等渲染引擎……<br>如果一直停在这里，多半是 <b>three.min.js</b> 没上传。');
+  if(!window.THREE) tgFail('正在等渲染引擎……<br>如果一直停在这里，多半是 <b>vendor/three.min.js</b> 没上传。');
 }, 8000);
 
 ensureThree();
