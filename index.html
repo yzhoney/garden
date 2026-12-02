@@ -83,11 +83,11 @@ window.addEventListener('unhandledrejection', function(e){
 <div id="flash"></div>
 <div id="fadeout"></div>
 <div id="boot">正在校准</div>
-<audio id="amb" src="audio/ambience.wav" loop preload="auto"></audio>
+<audio id="amb" src="ambience.wav" loop preload="auto"></audio>
 
-<script src="vendor/three.min.js"></script>
+<script src="three.min.js"></script>
 <script>
-(function(){
+function startGarden(){
 'use strict';
 
 /* ============================================================
@@ -1156,7 +1156,7 @@ function updateAudio(dt){
 /* ---------- 摄像头 + 手部 21 点 ---------- */
 var camOn = false, camStream = null, vidEl = null, mpHands = null;
 var camSrc = 'off', lastHandAt = 0, camTried = false;
-var MP_BASE = 'lib/hands/';
+var MP_BASE = '';
 
 function loadScript(src){
   return new Promise(function(res, rej){
@@ -1436,19 +1436,56 @@ function bootUp(){
   window.addEventListener('pagehide', releaseCamera);
 }
 
-if(!THREE_OK){
-  var s = document.createElement('script');
-  s.src = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
-  s.onload = function(){ THREE_OK = true; bootUp(); };
-  s.onerror = function(){
-    document.body.innerHTML = '<div style="color:#9ab;font:14px/2 sans-serif;padding:40px">three.js 没有加载成功。</div>';
-  };
-  document.head.appendChild(s);
-} else {
-  bootUp();
+bootUp();
+
+}  /* end startGarden */
+
+/* ---------- 加载 three.js（本地优先，CDN 兜底，全挂了给人话） ---------- */
+function tgFail(msg){
+  var b = document.getElementById('boot');
+  if(b){
+    b.classList.remove('hide');
+    b.style.opacity = '1';
+    b.style.padding = '0 8vw';
+    b.style.textAlign = 'center';
+    b.style.lineHeight = '2';
+    b.style.letterSpacing = '.18em';
+    b.style.fontSize = '13px';
+    b.innerHTML = msg;
+  }
 }
 
-})();
+function ensureThree(){
+  if(window.THREE){ startGarden(); return; }
+  var urls = [
+    'three.min.js',
+    'https://unpkg.com/three@0.128.0/build/three.min.js',
+    'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'
+  ];
+  var i = 0;
+  (function next(){
+    if(window.THREE){ startGarden(); return; }
+    if(i >= urls.length){
+      tgFail('渲染引擎没有加载成功。<br>请确认 <b>three.min.js</b> 已经一起上传，'
+        + '或者连上网再刷新一次。');
+      return;
+    }
+    var sc = document.createElement('script');
+    sc.src = urls[i++];
+    sc.async = true;
+    sc.onload = function(){ window.THREE ? startGarden() : next(); };
+    sc.onerror = function(){ next(); };
+    document.head.appendChild(sc);
+  })();
+}
+
+/* 8 秒还没起来 → 至少别让人对着「正在校准」发呆 */
+setTimeout(function(){
+  if(!window.THREE) tgFail('正在等渲染引擎……<br>如果一直停在这里，多半是 <b>three.min.js</b> 没上传。');
+}, 8000);
+
+ensureThree();
 </script>
 </body>
 </html>
